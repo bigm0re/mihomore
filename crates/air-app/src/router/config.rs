@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 
-use air_app::AppEvent;
 use air_app::events::AppNotificationLevel;
+use air_app::{AppEvent, RuntimeStatus};
 use air_error::AppResult;
 
 use super::context::CommandExecutionContext;
 use super::shared::{
-    reload_current_runtime_config_if_running, reload_runtime_config_if_running, runtime_is_running,
+    apply_current_mihomo_status, reload_current_runtime_config_if_running,
+    reload_runtime_config_if_running, runtime_is_running,
 };
 
 pub(super) async fn handle_load_profile(
@@ -32,6 +33,34 @@ pub(super) async fn handle_save_config(
         .save_current_config_validated(&profile)
         .await?;
     if runtime_is_running(&context.services) {
+        let needs_admin = context.services.current_config_enables_tun()?;
+        let running_with_admin = context.services.mihomo.is_running_with_admin().await;
+        if needs_admin && !running_with_admin {
+            // 普通权限下运行的 mihomo 无法通过热重载（PUT /configs）创建 TUN 虚拟网卡，
+            // 否则内核日志会报 Access is denied，而 HTTP 接口却假成功。
+            // 必须先停止普通进程，再走完整提权启动（已安装且路径匹配的内核服务，或降级弹 UAC）。
+            tracing::info!(
+                "tun enabled while core runs without admin rights; restarting core with elevation"
+            );
+            let config = context.services.launch_config().await?;
+            context
+                .services
+                .snapshots
+                .set_runtime_status(RuntimeStatus::Stopping);
+            let status = match context.services.mihomo.restart(config).await {
+                Ok(status) => status,
+                Err(error) => {
+                    apply_current_mihomo_status(&context.services).await;
+                    return Err(error);
+                }
+            };
+            context.services.apply_mihomo_status(status);
+            context.services.emit_notification(
+                AppNotificationLevel::Success,
+                "配置已保存，已以管理员权限重启内核以启用 TUN",
+            );
+            return Ok(());
+        }
         reload_runtime_config_if_running(&context.services).await?;
         context
             .services

@@ -429,11 +429,10 @@ impl Shell {
                 .ok_or_else(|| {
                     ConfigError::Validation("当前核心配置不可用，无法保存 TUN 设置".to_string())
                 })?;
-            document
-                .typed
-                .tun
-                .get_or_insert_with(TunConfig::default)
-                .enable = Some(enabled);
+            apply_tun_toggle_defaults(
+                document.typed.tun.get_or_insert_with(TunConfig::default),
+                enabled,
+            );
             Ok(ConfigDocument::with_typed(document.typed)?.to_yaml_string()?)
         })();
 
@@ -898,4 +897,36 @@ pub(super) fn collect_subscription_diagnostic_notices(
     }
 
     notices
+}
+
+/// 快捷开关启用 TUN 时，为未显式配置的必要字段补齐默认值。
+///
+/// 在 mihomo 中，`tun.auto-route` 默认是 `false`；如果没有开启它，即便成功创建了
+/// 虚拟网卡，Windows 路由表也不会把系统流量导进 TUN。只在用户未配置（`None` / 空）时
+/// 补全，尊重用户在设置页显式关闭 `auto-route` 的选择。
+pub(super) fn apply_tun_toggle_defaults(tun: &mut TunConfig, enabled: bool) {
+    tun.enable = Some(enabled);
+    if !enabled {
+        return;
+    }
+    if tun.auto_route.is_none() {
+        tun.auto_route = Some(true);
+    }
+    if tun.auto_detect_interface.is_none() {
+        tun.auto_detect_interface = Some(true);
+    }
+    if tun
+        .stack
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        tun.stack = Some("mixed".to_string());
+    }
+    if tun.dns_hijack.is_empty() {
+        tun.dns_hijack = vec!["any:53".to_string()];
+    }
+    if tun.mtu.is_none() {
+        tun.mtu = Some(1500);
+    }
 }

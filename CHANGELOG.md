@@ -5,6 +5,20 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.1] - 2026-12-24
+
+### 修复
+
+- **修复虚拟网卡（TUN）在运行中开启不提权、无法创建网卡及路由表不接管的问题**
+  - **运行时提权切换**：内核以普通权限运行中通过仪表盘/状态栏/设置开启 TUN 时，不再只发 `PUT /configs` 热重载（普通权限热重载必报 `Access is denied` 且接口假成功），而是自动停止普通进程，并以管理员权限重新启动内核。
+  - **支持重启切权**：点击「重启内核」时若发现管理员权限要求与当前运行权限不匹配，改为走完整 `stop -> start` 重新按目标权限拉起，不再走原地 `/restart` API。
+  - **未装服务降级 UAC**：移除“必须先安装内核服务”的强拦截；服务未安装或服务路径指向旧目录时，自动降级为 UAC 弹窗提权启动当前内核。
+  - **修复 UAC 提权核心无法停止的问题**：普通权限 GUI 改为通过命名停止事件（`Local\mihomore-elevated-stop-...`）与 `--owner-pid` 监控通知提权 helper 安全收尾，解决跨完整性级别 `TerminateProcess` 报 `Access is denied` 及残留孤儿进程问题。
+  - **Windows 服务路径同步与防僵尸**：重新安装/更新 `MihomoreCore` 服务时调用 `ChangeServiceConfigW` 同步更新 `ImagePath` 和目录参数；内核非 0 退出时服务立即结束，避免变成僵尸运行态。
+  - **自动补全 `auto-route: true` 与省略空列表**：默认配置与快捷开启 TUN 时自动补全 `auto-route: true` 和 `auto-detect-interface: true`（尊重用户显式关闭）；`TunConfig` 中的 `inet4-address` 等空数组不再落盘，交由 mihomo 自动分配默认网段。
+- **代理页左侧代理组列表未按订阅文档顺序排列，而是退化为 Emoji 字符的 Unicode 字典序**
+  （随 `0fa82b9` 提交修复，一并包含于 0.2.1 发布包中）。
+
 ## [0.2.0] - 2026-10-21
 
 ### 修复

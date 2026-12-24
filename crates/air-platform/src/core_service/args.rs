@@ -7,6 +7,7 @@ pub fn service_binary_args(paths: &CoreServicePaths) -> AppResult<Vec<String>> {
     let exe = std::env::current_exe().map_err(|error| {
         PlatformError::OperationFailed(format!("读取当前程序路径失败: {error}"))
     })?;
+    let exe = air_paths::simplify_path(&exe);
     Ok(vec![
         exe.to_string_lossy().to_string(),
         CORE_SERVICE_ARG.to_string(),

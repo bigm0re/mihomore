@@ -120,7 +120,11 @@ pub struct TunConfig {
     pub enable: Option<bool>,
     pub stack: Option<String>,
     pub device: Option<String>,
-    #[serde(deserialize_with = "empty_vec_if_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "empty_vec_if_null"
+    )]
     pub dns_hijack: Vec<String>,
     pub auto_detect_interface: Option<bool>,
     pub auto_route: Option<bool>,
@@ -134,19 +138,49 @@ pub struct TunConfig {
     pub iproute2_table_index: Option<u32>,
     pub iproute2_rule_index: Option<u32>,
     pub endpoint_independent_nat: Option<bool>,
-    #[serde(deserialize_with = "empty_vec_if_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "empty_vec_if_null"
+    )]
     pub route_address: Vec<String>,
-    #[serde(deserialize_with = "empty_vec_if_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "empty_vec_if_null"
+    )]
     pub route_exclude_address: Vec<String>,
-    #[serde(deserialize_with = "empty_vec_if_null")]
+    /// 空列表省略不写，交由 mihomo 自动分配默认 TUN 网段（`198.18.0.1/30`），
+    /// 避免写入 `inet4-address: []` 干扰内核的网卡地址初始化。
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "empty_vec_if_null"
+    )]
     pub inet4_address: Vec<String>,
-    #[serde(deserialize_with = "empty_vec_if_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "empty_vec_if_null"
+    )]
     pub route_address_set: Vec<String>,
-    #[serde(deserialize_with = "empty_vec_if_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "empty_vec_if_null"
+    )]
     pub route_exclude_address_set: Vec<String>,
-    #[serde(deserialize_with = "empty_vec_if_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "empty_vec_if_null"
+    )]
     pub include_interface: Vec<String>,
-    #[serde(deserialize_with = "empty_vec_if_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "empty_vec_if_null"
+    )]
     pub exclude_interface: Vec<String>,
     #[serde(flatten)]
     pub extensions: ExtensionMap,
@@ -288,5 +322,38 @@ mod tests {
         let serialized = serde_yaml::to_string(&document).expect("document should serialize");
 
         assert!(!serialized.contains("lan-allowed-ips"), "{serialized}");
+    }
+
+    /// 回归测试：TunConfig 中空的 `inet4-address` 等数组必须省略，不能序列化为 `[]`，
+    /// 交由 mihomo 自动分配默认 TUN 网段。
+    #[test]
+    fn empty_tun_address_lists_are_omitted_when_serializing() {
+        let tun = TunConfig {
+            enable: Some(true),
+            auto_route: Some(true),
+            ..TunConfig::default()
+        };
+
+        let yaml = serde_yaml::to_string(&tun).expect("tun config should serialize");
+
+        assert!(!yaml.contains("inet4-address"), "{yaml}");
+        assert!(!yaml.contains("route-address"), "{yaml}");
+        assert!(!yaml.contains("include-interface"), "{yaml}");
+        assert!(yaml.contains("enable: true"), "{yaml}");
+        assert!(yaml.contains("auto-route: true"), "{yaml}");
+    }
+
+    #[test]
+    fn non_empty_tun_inet4_address_is_preserved() {
+        let tun = TunConfig {
+            enable: Some(true),
+            inet4_address: vec!["198.18.0.1/30".to_string()],
+            ..TunConfig::default()
+        };
+
+        let yaml = serde_yaml::to_string(&tun).expect("tun config should serialize");
+
+        assert!(yaml.contains("inet4-address"), "{yaml}");
+        assert!(yaml.contains("198.18.0.1/30"), "{yaml}");
     }
 }

@@ -180,6 +180,11 @@ where
         Ok(status.clone())
     }
 
+    /// 当前受管内核进程是否具备管理员权限（Windows Service / UAC 提权 / 管理员进程）。
+    pub async fn is_running_with_admin(&self) -> bool {
+        self.process.running_with_admin().await
+    }
+
     async fn wait_health(&self) -> AppResult<()> {
         if !self.health_initial_delay.is_zero() {
             // mihomo 进程创建成功不代表 external-controller 已经完成监听；

@@ -23,6 +23,8 @@ pub struct ElevatedProcessConfig {
 pub struct ElevatedChild {
     #[cfg(windows)]
     handle: isize,
+    #[cfg(windows)]
+    stop_event: Option<isize>,
     pid: u32,
 }
 
@@ -58,7 +60,34 @@ impl Drop for ElevatedChild {
     fn drop(&mut self) {
         unsafe {
             let _ = windows_sys::Win32::Foundation::CloseHandle(self.raw_handle());
+            if let Some(event) = self.stop_event {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(
+                    event as windows_sys::Win32::Foundation::HANDLE,
+                );
+            }
         }
+    }
+}
+
+#[cfg(windows)]
+static ELEVATED_STOP_EVENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+fn create_stop_event() -> Option<(String, isize)> {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    let seq = ELEVATED_STOP_EVENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("Local\\mihomore-elevated-stop-{}-{seq}", std::process::id());
+    let wide = wide_null(&name);
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "failed to create elevated core stop event"
+        );
+        None
+    } else {
+        Some((name, handle as isize))
     }
 }
 
@@ -66,7 +95,7 @@ impl Drop for ElevatedChild {
 fn spawn_elevated_process(config: &ElevatedProcessConfig) -> AppResult<ElevatedChild> {
     use std::mem::{size_of, zeroed};
 
-    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
     use windows_sys::Win32::System::Threading::GetProcessId;
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NO_CONSOLE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -76,9 +105,14 @@ fn spawn_elevated_process(config: &ElevatedProcessConfig) -> AppResult<ElevatedC
     let current_exe = std::env::current_exe().map_err(|error| {
         PlatformError::OperationFailed(format!("读取当前程序路径失败: {error}"))
     })?;
+    let current_exe = air_paths::simplify_path(&current_exe);
+    let stop_event_info = create_stop_event();
+    let stop_event_name = stop_event_info.as_ref().map(|(name, _)| name.as_str());
+    let stop_event_handle = stop_event_info.as_ref().map(|(_, handle)| *handle);
     let operation = wide_null("runas");
     let file = wide_os_null(current_exe.as_os_str());
-    let helper_args = elevated_core_helper_args(config);
+    let helper_args =
+        elevated_core_helper_args_with_control(config, Some(std::process::id()), stop_event_name);
     let parameters = wide_null(&air_platform::privilege::join_windows_args(&helper_args));
     let directory = wide_os_null(config.current_dir.as_os_str());
 
@@ -95,6 +129,11 @@ fn spawn_elevated_process(config: &ElevatedProcessConfig) -> AppResult<ElevatedC
     // helper 再启动 mihomo、写 core.log、等待退出，GUI 仍只持有一个可等待/终止的提权进程句柄。
     let ok = unsafe { ShellExecuteExW(&mut execute_info) };
     if ok == 0 || execute_info.hProcess.is_null() {
+        if let Some(event) = stop_event_handle {
+            unsafe {
+                let _ = CloseHandle(event as HANDLE);
+            }
+        }
         return Err(PlatformError::OperationFailed(format!(
             "管理员权限申请被取消或核心启动失败，ShellExecuteExW={}",
             unsafe { GetLastError() }
@@ -105,6 +144,7 @@ fn spawn_elevated_process(config: &ElevatedProcessConfig) -> AppResult<ElevatedC
     let pid = unsafe { GetProcessId(execute_info.hProcess) };
     Ok(ElevatedChild {
         handle: execute_info.hProcess as isize,
+        stop_event: stop_event_handle,
         pid,
     })
 }
@@ -114,7 +154,16 @@ fn spawn_elevated_process(_config: &ElevatedProcessConfig) -> AppResult<Elevated
     Err(PlatformError::Unsupported("当前平台不支持单独提权启动核心进程".into()).into())
 }
 
+#[cfg(test)]
 fn elevated_core_helper_args(config: &ElevatedProcessConfig) -> Vec<String> {
+    elevated_core_helper_args_with_control(config, None, None)
+}
+
+fn elevated_core_helper_args_with_control(
+    config: &ElevatedProcessConfig,
+    owner_pid: Option<u32>,
+    stop_event_name: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         ELEVATED_CORE_HELPER_ARG.to_string(),
         "--program".to_string(),
@@ -125,6 +174,14 @@ fn elevated_core_helper_args(config: &ElevatedProcessConfig) -> Vec<String> {
     if let Some(path) = &config.console_log_path {
         args.push("--log".to_string());
         args.push(path.to_string_lossy().to_string());
+    }
+    if let Some(pid) = owner_pid {
+        args.push("--owner-pid".to_string());
+        args.push(pid.to_string());
+    }
+    if let Some(event_name) = stop_event_name {
+        args.push("--stop-event".to_string());
+        args.push(event_name.to_string());
     }
     for (key, value) in &config.env {
         args.push("--env".to_string());
@@ -144,6 +201,8 @@ pub struct ElevatedCoreHelperConfig {
     pub env: BTreeMap<String, String>,
     pub current_dir: PathBuf,
     pub console_log_path: Option<PathBuf>,
+    pub owner_pid: Option<u32>,
+    pub stop_event_name: Option<String>,
 }
 
 pub fn elevated_core_helper_requested() -> bool {
@@ -161,6 +220,8 @@ fn parse_elevated_core_helper_args(
     let mut program = None;
     let mut current_dir = None;
     let mut console_log_path = None;
+    let mut owner_pid = None;
+    let mut stop_event_name = None;
     let mut env = BTreeMap::new();
     let mut core_args = Vec::new();
     let mut iter = args
@@ -171,6 +232,13 @@ fn parse_elevated_core_helper_args(
             "--program" => program = iter.next().map(PathBuf::from),
             "--cwd" => current_dir = iter.next().map(PathBuf::from),
             "--log" => console_log_path = iter.next().map(PathBuf::from),
+            "--owner-pid" => {
+                owner_pid = iter
+                    .next()
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|pid| *pid > 0);
+            }
+            "--stop-event" => stop_event_name = iter.next(),
             "--arg" => {
                 if let Some(value) = iter.next() {
                     core_args.push(value);
@@ -201,6 +269,8 @@ fn parse_elevated_core_helper_args(
         current_dir: current_dir
             .ok_or_else(|| PlatformError::OperationFailed("缺少核心工作目录".into()))?,
         console_log_path,
+        owner_pid,
+        stop_event_name,
     })
 }
 
@@ -237,11 +307,25 @@ fn run_elevated_core_helper(config: ElevatedCoreHelperConfig) -> AppResult<()> {
         .stderr
         .take()
         .map(|stream| helper_log_reader(stream, config.console_log_path.clone(), "stderr"));
-    let status = child.wait().map_err(|error| {
-        let message = format!("等待提权 mihomo 退出失败: {error}");
-        append_helper_log(config.console_log_path.as_deref(), "stderr", &message);
-        PlatformError::OperationFailed(message)
-    })?;
+
+    #[cfg(windows)]
+    let exit_code = wait_elevated_helper_child(
+        &mut child,
+        config.owner_pid,
+        config.stop_event_name.as_deref(),
+        config.console_log_path.as_deref(),
+    )?;
+
+    #[cfg(not(windows))]
+    let exit_code = {
+        let status = child.wait().map_err(|error| {
+            let message = format!("等待提权 mihomo 退出失败: {error}");
+            append_helper_log(config.console_log_path.as_deref(), "stderr", &message);
+            PlatformError::OperationFailed(message)
+        })?;
+        status.code().unwrap_or(1)
+    };
+
     if let Some(thread) = stdout_thread {
         let _ = thread.join();
     }
@@ -251,12 +335,82 @@ fn run_elevated_core_helper(config: ElevatedCoreHelperConfig) -> AppResult<()> {
     append_helper_log(
         config.console_log_path.as_deref(),
         "stdout",
-        &format!(
-            "mihomore elevated helper observed mihomo exit: {:?}",
-            status.code()
-        ),
+        &format!("mihomore elevated helper exiting with code: {exit_code}"),
     );
-    std::process::exit(status.code().unwrap_or(1));
+    std::process::exit(exit_code);
+}
+
+#[cfg(windows)]
+fn wait_elevated_helper_child(
+    child: &mut std::process::Child,
+    owner_pid: Option<u32>,
+    stop_event_name: Option<&str>,
+    console_log_path: Option<&Path>,
+) -> AppResult<i32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenEventW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
+    };
+
+    const EVENT_SYNCHRONIZE: u32 = PROCESS_SYNCHRONIZE;
+    let child_handle = child.as_raw_handle() as HANDLE;
+    let mut handles: Vec<HANDLE> = vec![child_handle];
+    let mut stop_handle: Option<HANDLE> = None;
+    let mut owner_handle: Option<HANDLE> = None;
+
+    if let Some(name) = stop_event_name {
+        let wide = wide_null(name);
+        let h = unsafe { OpenEventW(EVENT_SYNCHRONIZE, 0, wide.as_ptr()) };
+        if !h.is_null() {
+            stop_handle = Some(h);
+            handles.push(h);
+        }
+    }
+    if let Some(pid) = owner_pid {
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if !h.is_null() {
+            owner_handle = Some(h);
+            handles.push(h);
+        }
+    }
+
+    let wait_result =
+        unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, u32::MAX) };
+
+    if let Some(h) = stop_handle {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+    if let Some(h) = owner_handle {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+
+    let triggered_index = wait_result
+        .checked_sub(WAIT_OBJECT_0)
+        .map(|idx| idx as usize);
+    if triggered_index == Some(0) {
+        let status = child.wait().map_err(|error| {
+            let message = format!("等待提权 mihomo 退出失败: {error}");
+            append_helper_log(console_log_path, "stderr", &message);
+            PlatformError::OperationFailed(message)
+        })?;
+        return Ok(status.code().unwrap_or(1));
+    }
+
+    // 收到来自 GUI 的停止事件，或 GUI 进程已退出：终止 mihomo 子进程后正常退出 0，
+    // 让普通权限 GUI 无需跨权限强杀 helper 就能干净收尾，也不留高权限孤儿进程。
+    append_helper_log(
+        console_log_path,
+        "stdout",
+        "mihomore elevated helper stopping mihomo on control/owner signal",
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(0)
 }
 
 fn helper_log_reader<T>(
@@ -425,7 +579,17 @@ fn elevated_wait_timeout(
 
 #[cfg(windows)]
 fn elevated_kill(child: &ElevatedChild) -> AppResult<()> {
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{SetEvent, TerminateProcess};
+
+    // 普通权限 GUI 持有高完整性 helper 进程句柄时，TerminateProcess 会因 UIPI 被拒绝（err 5）。
+    // 优先通过 GUI 自己创建的命名停止事件通知 helper 自行结束 mihomo 并退出。
+    if let Some(event) = child.stop_event {
+        let ok = unsafe { SetEvent(event as HANDLE) };
+        if ok != 0 {
+            return Ok(());
+        }
+    }
 
     let ok = unsafe { TerminateProcess(child.raw_handle(), 1) };
     if ok == 0 {
@@ -481,6 +645,32 @@ mod tests {
         assert_eq!(parsed.env, config.env);
         assert_eq!(parsed.current_dir, config.current_dir);
         assert_eq!(parsed.console_log_path, config.console_log_path);
+        assert_eq!(parsed.owner_pid, None);
+        assert_eq!(parsed.stop_event_name, None);
+    }
+
+    #[test]
+    fn elevated_core_helper_args_roundtrip_control_flags() {
+        let config = ElevatedProcessConfig {
+            program: PathBuf::from(r"C:\Air\mihomo.exe"),
+            args: vec!["-d".into(), r"C:\Air Config".into()],
+            env: BTreeMap::new(),
+            current_dir: PathBuf::from(r"C:\Air Config"),
+            console_log_path: None,
+        };
+
+        let parsed = parse_elevated_core_helper_args(elevated_core_helper_args_with_control(
+            &config,
+            Some(9527),
+            Some("Local\\mihomore-elevated-stop-9527-1"),
+        ))
+        .unwrap();
+
+        assert_eq!(parsed.owner_pid, Some(9527));
+        assert_eq!(
+            parsed.stop_event_name.as_deref(),
+            Some("Local\\mihomore-elevated-stop-9527-1")
+        );
     }
 
     #[test]

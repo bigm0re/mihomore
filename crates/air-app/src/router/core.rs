@@ -1,6 +1,6 @@
 use air_app::RuntimeStatus;
 use air_app::events::AppNotificationLevel;
-use air_error::{AppResult, RuntimeError};
+use air_error::AppResult;
 
 use super::context::CommandExecutionContext;
 use super::shared::{apply_current_mihomo_status, ensure_not_canceled, runtime_is_running};
@@ -32,17 +32,6 @@ pub(super) async fn handle_start_core(context: &CommandExecutionContext) -> AppR
         requires_admin = config.requires_admin,
         "core launch config resolved"
     );
-    if core_service_missing_for_admin_launch(context, config.requires_admin)? {
-        context.services.emit_notification(
-            AppNotificationLevel::Warning,
-            "TUN 需要先安装内核服务；请在设置页打开“内核服务”。",
-        );
-        context.cancellations.remove("core");
-        return Err(RuntimeError::UnsupportedCommand(
-            "内核服务未安装，无法启动需要管理员权限的 TUN 内核".into(),
-        )
-        .into());
-    }
     context
         .services
         .snapshots
@@ -87,33 +76,33 @@ pub(super) async fn handle_stop_core(context: &CommandExecutionContext) -> AppRe
 pub(super) async fn handle_restart_core(context: &CommandExecutionContext) -> AppResult<()> {
     ensure_not_canceled(&context.token)?;
     if runtime_is_running(&context.services) {
-        // 运行中重启优先走 mihomo 的快速 /restart；Windows 服务托管路径会在旧子进程退出后
-        // 保持服务和 JobObject 存活，让 mihomo 自身的后台重启不会被托管边界误杀。
-        context.services.write_runtime_config_validated().await?;
-        context
-            .services
-            .mihomo_clients
-            .client()?
-            .restart_core_default()
-            .await?;
-        context
-            .services
-            .emit_notification(AppNotificationLevel::Success, "内核重启请求已发送");
-        context.cancellations.remove("core");
-        return Ok(());
+        let needs_admin = context.services.current_config_enables_tun()?;
+        let running_with_admin = context.services.mihomo.is_running_with_admin().await;
+        if needs_admin == running_with_admin {
+            // 权限边界没有变化时才走 mihomo 的快速 /restart；Windows 服务托管路径会在旧子进程
+            // 退出后保持服务和 JobObject 存活，让 mihomo 自身的后台重启不会被托管边界误杀。
+            context.services.write_runtime_config_validated().await?;
+            context
+                .services
+                .mihomo_clients
+                .client()?
+                .restart_core_default()
+                .await?;
+            context
+                .services
+                .emit_notification(AppNotificationLevel::Success, "内核重启请求已发送");
+            context.cancellations.remove("core");
+            return Ok(());
+        }
+        // 权限要求变化（例如从普通权限切到 TUN 提权，或退出 TUN 降回普通权限）时，
+        // 必须走完整 stop -> start 重新按新权限级别拉起进程（服务或 UAC 提权）。
+        tracing::info!(
+            needs_admin,
+            running_with_admin,
+            "core admin privilege requirement changed; performing full restart"
+        );
     }
     let config = context.services.launch_config().await?;
-    if core_service_missing_for_admin_launch(context, config.requires_admin)? {
-        context.services.emit_notification(
-            AppNotificationLevel::Warning,
-            "TUN 需要先安装内核服务；请在设置页打开“内核服务”。",
-        );
-        context.cancellations.remove("core");
-        return Err(RuntimeError::UnsupportedCommand(
-            "内核服务未安装，无法重启需要管理员权限的 TUN 内核".into(),
-        )
-        .into());
-    }
     context
         .services
         .snapshots
@@ -169,16 +158,4 @@ pub(super) async fn handle_uninstall_core_service(
         },
     );
     Ok(())
-}
-
-fn core_service_missing_for_admin_launch(
-    context: &CommandExecutionContext,
-    requires_admin: bool,
-) -> AppResult<bool> {
-    Ok(requires_admin
-        && air_platform::core_service::core_service_required_for_admin_launch()
-        && !context
-            .services
-            .refresh_core_service_projection()?
-            .installed)
 }

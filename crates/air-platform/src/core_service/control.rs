@@ -1,9 +1,12 @@
 use air_error::{AppResult, PlatformError};
 
-use super::args::{service_start_args, wide_null};
-use super::types::{CORE_SERVICE_NAME, CoreServiceSnapshot};
+use super::args::{service_binary_args, service_start_args, wide_null};
+use super::types::{CORE_SERVICE_NAME, CoreServicePaths, CoreServiceSnapshot};
 pub fn query_core_service() -> AppResult<CoreServiceSnapshot> {
     query_core_service_impl()
+}
+pub fn core_service_matches_paths(paths: &CoreServicePaths) -> AppResult<bool> {
+    core_service_matches_paths_impl(paths)
 }
 pub fn start_core_service() -> AppResult<()> {
     start_core_service_impl(std::process::id())
@@ -361,4 +364,104 @@ fn terminate_service_process(
         .into());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn core_service_matches_paths_impl(paths: &CoreServicePaths) -> AppResult<bool> {
+    let Some(installed_image_path) = read_service_image_path_from_registry()? else {
+        return Ok(false);
+    };
+    let expected = air_platform::privilege::join_windows_args(&service_binary_args(paths)?);
+    Ok(service_command_line_matches(
+        &installed_image_path,
+        &expected,
+    ))
+}
+
+#[cfg(not(windows))]
+fn core_service_matches_paths_impl(_paths: &CoreServicePaths) -> AppResult<bool> {
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn read_service_image_path_from_registry() -> AppResult<Option<String>> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    // 普通用户的服务 DACL（LCRPWP）通常不含 SERVICE_QUERY_CONFIG，导致 sc.exe qc /
+    // QueryServiceConfigW 会被拒绝；但 Users 对 HKLM\Services\<Name> 默认有只读权，
+    // 直接从注册表读取 ImagePath 对现存旧服务同样兼容生效。
+    let subkey = wide_null(&format!(
+        r"SYSTEM\CurrentControlSet\Services\{CORE_SERVICE_NAME}"
+    ));
+    let mut key = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Ok(None);
+    }
+
+    let value_name = wide_null("ImagePath");
+    let mut value_type = 0u32;
+    let mut bytes_len = 0u32;
+    let query_len = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            std::ptr::null_mut(),
+            &mut bytes_len,
+        )
+    };
+    if query_len != ERROR_SUCCESS
+        || bytes_len == 0
+        || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+    {
+        unsafe {
+            RegCloseKey(key);
+        }
+        return Ok(None);
+    }
+
+    let mut buffer = vec![0u16; (bytes_len as usize).div_ceil(2)];
+    let query_data = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            buffer.as_mut_ptr() as *mut u8,
+            &mut bytes_len,
+        )
+    };
+    unsafe {
+        RegCloseKey(key);
+    }
+    if query_data != ERROR_SUCCESS {
+        return Ok(None);
+    }
+    let len = buffer
+        .iter()
+        .position(|&ch| ch == 0)
+        .unwrap_or(buffer.len());
+    Ok(Some(String::from_utf16_lossy(&buffer[..len])))
+}
+
+pub(super) fn service_command_line_matches(installed: &str, expected: &str) -> bool {
+    let normalize = |raw: &str| raw.trim().replace(r"\\?\", "").to_ascii_lowercase();
+    normalize(installed) == normalize(expected)
 }

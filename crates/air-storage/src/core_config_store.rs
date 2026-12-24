@@ -46,6 +46,8 @@ tun:
   enable: true
   device: mihomore
   stack: mixed
+  auto-route: true
+  auto-detect-interface: true
   dns-hijack:
     - any:53
   mtu: 1500
@@ -464,6 +466,19 @@ mod tests {
                 .as_ref()
                 .and_then(|tun| tun.device.as_deref()),
             Some("mihomore")
+        );
+        assert_eq!(
+            document.typed.tun.as_ref().and_then(|tun| tun.auto_route),
+            Some(true),
+            "默认配置必须包含 auto-route: true，否则 TUN 虚拟网卡不会接管系统路由"
+        );
+        assert_eq!(
+            document
+                .typed
+                .tun
+                .as_ref()
+                .and_then(|tun| tun.auto_detect_interface),
+            Some(true)
         );
         assert_eq!(
             document

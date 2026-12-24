@@ -37,9 +37,9 @@ pub(super) fn uninstall_core_service_elevated_body() -> AppResult<()> {
 #[cfg(windows)]
 fn install_core_service_impl(paths: &CoreServicePaths) -> AppResult<()> {
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, CreateServiceW, OpenServiceW, SC_MANAGER_CONNECT,
+        ChangeServiceConfigW, CloseServiceHandle, CreateServiceW, OpenServiceW, SC_MANAGER_CONNECT,
         SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_CHANGE_CONFIG, SERVICE_DEMAND_START,
-        SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STOP,
+        SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STOP,
         SERVICE_WIN32_OWN_PROCESS,
     };
     const ERROR_SERVICE_EXISTS: i32 = 1073;
@@ -74,28 +74,61 @@ fn install_core_service_impl(paths: &CoreServicePaths) -> AppResult<()> {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(ERROR_SERVICE_EXISTS) {
             let manager = super::control::open_service_manager(SC_MANAGER_CONNECT)?;
-            let service = unsafe {
-                OpenServiceW(
-                    manager,
-                    service_name.as_ptr(),
-                    SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP,
-                )
-            };
+            let desired_access =
+                SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP;
+            let mut service =
+                unsafe { OpenServiceW(manager, service_name.as_ptr(), desired_access) };
+            if service.is_null()
+                && std::io::Error::last_os_error().raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
+            {
+                let _ =
+                    super::windows_acl::recover_core_service_acl(manager, service_name.as_ptr());
+                service = unsafe { OpenServiceW(manager, service_name.as_ptr(), desired_access) };
+            }
             unsafe {
                 CloseServiceHandle(manager);
             }
             if service.is_null() {
                 return Err(PlatformError::OperationFailed(format!(
-                    "内核服务已存在，但无法打开以更新权限: {}",
+                    "内核服务已存在，但无法打开以更新配置与权限: {}",
                     std::io::Error::last_os_error()
                 ))
                 .into());
             }
-            let result = super::windows_acl::grant_interactive_users_service_control(service);
+            // 服务已存在时（如用户把软件解压到新目录或升级版本），必须同步更新
+            // ImagePath 和目录参数，否则服务启动后拉起的仍是旧目录的内核与配置。
+            let config_updated = unsafe {
+                ChangeServiceConfigW(
+                    service,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_DEMAND_START,
+                    SERVICE_ERROR_NORMAL,
+                    command_line.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    display_name.as_ptr(),
+                )
+            };
+            let _ = SERVICE_NO_CHANGE;
+            let config_result: AppResult<()> = if config_updated == 0 {
+                Err(PlatformError::OperationFailed(format!(
+                    "更新内核服务路径失败: {}",
+                    std::io::Error::last_os_error()
+                ))
+                .into())
+            } else {
+                Ok(())
+            };
+            let acl_result = super::windows_acl::grant_interactive_users_service_control(service);
             unsafe {
                 CloseServiceHandle(service);
             }
-            return result;
+            config_result?;
+            return acl_result;
         }
         return Err(PlatformError::OperationFailed(format!("创建内核服务失败: {error}")).into());
     }

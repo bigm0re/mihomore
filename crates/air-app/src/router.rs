@@ -1112,6 +1112,109 @@ mod tests {
         assert!(runtime_config.contains("mixed-port: 19090"));
     }
 
+    /// 回归测试：内核以普通权限运行时，如果在配置里开启 TUN（`tun.enable: true`），
+    /// `SaveConfig` 绝不能走 `PUT /configs` 热重载（那会导致 mihomo 静默报 Access is denied，
+    /// 而接口却假成功），必须跳过热重载并进入提权重启流程。
+    #[test]
+    fn save_config_enabling_tun_on_non_admin_core_restarts_instead_of_hot_reload() {
+        let server = DelayApiServer::spawn();
+        let (_temp, router) = router_in_temp();
+        router
+            .services()
+            .snapshots
+            .set_runtime_status(RuntimeStatus::Running);
+        let mut events = router.services().runtime.subscribe();
+
+        let id = router.dispatch(AppCommand::SaveConfig {
+            profile: format!(
+                "mixed-port: 19090\nexternal-controller: {}\ntun:\n  enable: true\n",
+                server.base_addr
+            ),
+        });
+        let received = collect_until_finished(&mut events, id);
+
+        assert!(received.iter().any(|event| {
+            matches!(event, AppEvent::CommandFinished { id: finished } if *finished == id)
+        }));
+        assert!(
+            matches!(server.requests.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "在普通权限核心上启用 TUN 不得走 PUT /configs 热重载"
+        );
+        // 因测试临时目录里无真实 mihomo 二进制，进入提权重启流程时会走到 launch_config 并报错退出，
+        // 不会静默返回成功；且错误不应是“内核服务未安装”的强拦截。
+        let error = received
+            .iter()
+            .find_map(|event| match event {
+                AppEvent::UserVisibleError { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .expect("missing mihomo binary should surface launch error on privileged restart");
+        assert!(!error.contains("内核服务未安装"), "{error}");
+    }
+
+    /// 回归测试：内核以普通权限运行时，若配置中已启用 TUN，点击「重启内核」
+    /// 不能走原地热重启 `/restart` API，必须退出普通进程按提权配置重启。
+    #[test]
+    fn restart_core_when_tun_enabled_without_admin_skips_fast_restart_api() {
+        let server = DelayApiServer::spawn();
+        let (_temp, router) = router_in_temp();
+        router
+            .services()
+            .save_current_config(&format!(
+                "external-controller: {}\ntun:\n  enable: true\n",
+                server.base_addr
+            ))
+            .unwrap();
+        router
+            .services()
+            .snapshots
+            .set_runtime_status(RuntimeStatus::Running);
+        let mut events = router.services().runtime.subscribe();
+
+        let id = router.dispatch(AppCommand::RestartCore);
+        let received = collect_until_finished(&mut events, id);
+
+        assert!(
+            matches!(server.requests.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "权限要求变化时不得走快速 POST /restart"
+        );
+        let error = received
+            .iter()
+            .find_map(|event| match event {
+                AppEvent::UserVisibleError { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .expect("should reach launch_config instead of fast API restart");
+        assert!(!error.contains("内核服务未安装"), "{error}");
+    }
+
+    /// 回归测试：即使用户未安装 Windows 内核服务，开启 TUN 启动核心也不能被强行阻断，
+    /// 允许后续在 ProcessManager 中降级弹 UAC 提权启动。
+    #[test]
+    fn start_core_with_tun_does_not_reject_with_missing_service_error() {
+        let (_temp, router) = router_in_temp();
+        router
+            .services()
+            .save_current_config("mixed-port: 7890\ntun:\n  enable: true\n")
+            .unwrap();
+        let mut events = router.services().runtime.subscribe();
+
+        let id = router.dispatch(AppCommand::StartCore);
+        let received = collect_until_finished(&mut events, id);
+
+        let error = received
+            .iter()
+            .find_map(|event| match event {
+                AppEvent::UserVisibleError { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .expect("missing mihomo binary should fail in launch_config");
+        assert!(
+            !error.contains("内核服务未安装"),
+            "未安装服务时应允许降级弹 UAC，不应在启动前直接报服务未安装: {error}"
+        );
+    }
+
     #[test]
     fn debug_override_script_emits_preview_without_writing_runtime_config() {
         let (_temp, router) = router_in_temp();

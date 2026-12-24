@@ -9,7 +9,9 @@ mod windows_acl;
 mod worker;
 
 pub use args::service_binary_args;
-pub use control::{query_core_service, start_core_service, stop_core_service};
+pub use control::{
+    core_service_matches_paths, query_core_service, start_core_service, stop_core_service,
+};
 pub use elevated::run_elevated_service_helper_from_env;
 pub use install::{install_core_service, uninstall_core_service};
 pub use types::{
@@ -89,5 +91,17 @@ mod tests {
             sddl.contains("(A;;LCRPWP;;;BU)"),
             "普通 Users 只应具备查询、启动和停止服务的最小交互权限"
         );
+    }
+
+    #[test]
+    fn service_command_line_comparison_ignores_case_and_verbatim_prefix() {
+        let installed = r#""\\?\d:\mihomore\mihomore.exe" --mihomore-core-service --config-dir "D:\mihomore\config""#;
+        let expected = r#""D:\mihomore\mihomore.exe" --mihomore-core-service --config-dir "d:\mihomore\config""#;
+
+        assert!(control::service_command_line_matches(installed, expected));
+        assert!(!control::service_command_line_matches(
+            installed,
+            r#""E:\mihomore-v2\mihomore.exe" --mihomore-core-service --config-dir "E:\mihomore-v2\config""#
+        ));
     }
 }

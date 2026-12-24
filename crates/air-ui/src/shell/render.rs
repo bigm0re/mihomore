@@ -398,12 +398,12 @@ impl Shell {
         let (title, message, confirm) = match action {
             CoreServiceConfirmation::Install => (
                 "安装内核服务",
-                "将通过 UAC 创建 Windows Service，后续 TUN 内核可由服务启动。",
+                "将通过 UAC 创建或更新 Windows Service，后续 TUN 内核可由服务免弹窗启动。",
                 "安装",
             ),
             CoreServiceConfirmation::Uninstall => (
                 "卸载内核服务",
-                "将通过 UAC 停止并删除 Windows Service，之后 TUN 内核启动会要求重新安装服务。",
+                "将通过 UAC 停止并删除 Windows Service，之后启动 TUN 内核时将改用 UAC 弹窗提权。",
                 "卸载",
             ),
         };

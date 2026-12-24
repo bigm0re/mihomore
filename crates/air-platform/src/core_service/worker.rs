@@ -282,6 +282,12 @@ fn run_service_worker(
                     status.code()
                 ),
             );
+            // 非 0 退出一定是启动失败或致命异常（mihomo `/restart` 交接时的退出码为 0）。
+            // 此时必须立即停止服务，否则服务会以无核心进程的僵尸态一直停留在 SERVICE_RUNNING。
+            if status.code() != Some(0) {
+                set_service_status(handle, SERVICE_STOP_PENDING, 0);
+                break;
+            }
             // mihomo 的 /restart 可能让原进程退出并自行拉起新进程。这里不能结束服务或释放
             // JobObject，否则新进程若仍在同一个 JobObject 中，会被 kill-on-close 一并杀掉。
             if let Ok(mut slot) = SERVICE_CHILD.lock() {

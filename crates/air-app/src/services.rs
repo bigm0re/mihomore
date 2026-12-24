@@ -782,7 +782,7 @@ impl AppServices {
         Ok(apply_override_script(&subscription_name, &runtime, script)?)
     }
 
-    fn current_config_enables_tun(&self) -> AppResult<bool> {
+    pub fn current_config_enables_tun(&self) -> AppResult<bool> {
         Ok(document_enables_tun(
             &self.core_config_store.load_user_config()?,
         ))

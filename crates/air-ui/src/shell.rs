@@ -778,4 +778,33 @@ mod tests {
         };
         assert!(!should_hide_window_on_startup(&visible_settings, true));
     }
+
+    #[test]
+    fn tun_toggle_defaults_enable_auto_route_without_overwriting_explicit_choice() {
+        let mut tun = air_config::model::TunConfig::default();
+
+        crate::shell::actions::apply_tun_toggle_defaults(&mut tun, true);
+
+        assert_eq!(tun.enable, Some(true));
+        assert_eq!(tun.auto_route, Some(true));
+        assert_eq!(tun.auto_detect_interface, Some(true));
+        assert_eq!(tun.stack.as_deref(), Some("mixed"));
+        assert_eq!(tun.dns_hijack, vec!["any:53".to_string()]);
+        assert_eq!(tun.mtu, Some(1500));
+
+        // 用户显式把 auto-route 设成 false 时，快捷开启不能覆盖用户的明确配置。
+        let mut explicit = air_config::model::TunConfig {
+            auto_route: Some(false),
+            auto_detect_interface: Some(false),
+            ..Default::default()
+        };
+        crate::shell::actions::apply_tun_toggle_defaults(&mut explicit, true);
+        assert_eq!(explicit.auto_route, Some(false));
+        assert_eq!(explicit.auto_detect_interface, Some(false));
+
+        // 关闭 TUN 时保留既有子选项，只把 enable 置为 false。
+        crate::shell::actions::apply_tun_toggle_defaults(&mut tun, false);
+        assert_eq!(tun.enable, Some(false));
+        assert_eq!(tun.auto_route, Some(true));
+    }
 }

@@ -186,9 +186,26 @@ impl MihomoProcessManager {
         );
         inner.status = CoreProcessStatus::Starting;
         if should_elevate {
-            if core_service::query_core_service()?.installed {
+            let use_service = match should_use_installed_core_service(&config) {
+                Ok(use_service) => use_service,
+                Err(error) => {
+                    inner.status = CoreProcessStatus::Failed {
+                        message: error.to_string(),
+                    };
+                    inner.last_error = Some(error.to_string());
+                    return Err(error);
+                }
+            };
+            if use_service {
                 tracing::info!("starting mihomo through installed core service");
-                core_service::start_core_service()?;
+                if let Err(error) = core_service::start_core_service() {
+                    inner.status = CoreProcessStatus::Failed {
+                        message: error.to_string(),
+                    };
+                    inner.last_error = Some(error.to_string());
+                    tracing::warn!(error = %error, "failed to start installed core service");
+                    return Err(error);
+                }
                 inner.child = Some(ManagedChild::Service);
                 inner.status = CoreProcessStatus::Running { pid: 0 };
                 return Ok(inner.status.clone());
@@ -330,6 +347,11 @@ pub trait ProcessControl: Send + Sync {
     async fn stop_process(&self) -> AppResult<CoreProcessStatus>;
     async fn restart_process(&self, config: ProcessLaunchConfig) -> AppResult<CoreProcessStatus>;
     async fn process_status(&self) -> AppResult<CoreProcessStatus>;
+    /// 当前受管内核进程是否具备管理员权限（包括 Windows Service、UAC 提权子进程，
+    /// 或 GUI 自身已以管理员权限运行）。
+    async fn running_with_admin(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -350,6 +372,38 @@ impl ProcessControl for MihomoProcessManager {
     async fn process_status(&self) -> AppResult<CoreProcessStatus> {
         self.refresh_status_from_child().await
     }
+
+    async fn running_with_admin(&self) -> bool {
+        let mut inner = self.inner.lock().await;
+        let _ = reap_exited_child(&mut inner, &self.events);
+        match inner.child.as_ref() {
+            Some(ManagedChild::Service | ManagedChild::Elevated(_)) => true,
+            Some(ManagedChild::Tokio(_)) => {
+                privilege::current_process_is_elevated().unwrap_or(false)
+            }
+            None => false,
+        }
+    }
+}
+
+fn should_use_installed_core_service(config: &ProcessLaunchConfig) -> AppResult<bool> {
+    if !core_service::query_core_service()?.installed {
+        return Ok(false);
+    }
+    if config.safe_paths.len() >= 3 {
+        let expected_paths = core_service::CoreServicePaths::from_base_dirs(
+            &config.safe_paths[0],
+            &config.safe_paths[1],
+            &config.safe_paths[2],
+        );
+        if !core_service::core_service_matches_paths(&expected_paths)? {
+            tracing::warn!(
+                "installed core service points to a different executable or data directory; falling back to UAC elevation"
+            );
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl MihomoProcessManager {
